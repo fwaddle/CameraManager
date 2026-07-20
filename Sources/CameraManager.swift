@@ -368,9 +368,40 @@ open class CameraManager: NSObject, AVCaptureFileOutputRecordingDelegate, AVCapt
         AVCaptureDevice.default(for: AVMediaType.audio)
     }()
     
-    fileprivate var stillImageOutput: AVCapturePhotoOutput?
-    fileprivate var movieOutput: AVCaptureMovieFileOutput?
-    fileprivate var previewLayer: AVCaptureVideoPreviewLayer?
+    // Guards the outputs and the preview layer below. They are written on
+    // `sessionQueue` (`_setupOutputs`, `_getStillImageOutput`, `_setupOutputMode`,
+    // `_setupPreviewLayer`) but read from the main thread (`resetOrientation`,
+    // `recordedDuration`, …) and from the Core Motion queue (`_orientationChanged`).
+    // Every access goes through the computed properties below.
+    fileprivate let outputsLock = NSLock()
+
+    fileprivate var _stillImageOutputStorage: AVCapturePhotoOutput?
+    fileprivate var _movieOutputStorage: AVCaptureMovieFileOutput?
+    fileprivate var _previewLayerStorage: AVCaptureVideoPreviewLayer?
+
+    // Never call out to AVFoundation (or anything re-entrant) from inside `body` —
+    // the lock is non-recursive and only ever guards the three stores below.
+    fileprivate func withOutputsLock<T>(_ body: () -> T) -> T {
+        outputsLock.lock()
+        defer { outputsLock.unlock() }
+        return body()
+    }
+
+    fileprivate var stillImageOutput: AVCapturePhotoOutput? {
+        get { withOutputsLock { _stillImageOutputStorage } }
+        set { withOutputsLock { _stillImageOutputStorage = newValue } }
+    }
+
+    fileprivate var movieOutput: AVCaptureMovieFileOutput? {
+        get { withOutputsLock { _movieOutputStorage } }
+        set { withOutputsLock { _movieOutputStorage = newValue } }
+    }
+
+    fileprivate var previewLayer: AVCaptureVideoPreviewLayer? {
+        get { withOutputsLock { _previewLayerStorage } }
+        set { withOutputsLock { _previewLayerStorage = newValue } }
+    }
+
     fileprivate var library: PHPhotoLibrary?
     
     fileprivate var cameraIsSetup = false
