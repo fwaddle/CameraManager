@@ -411,8 +411,25 @@ open class CameraManager: NSObject, AVCaptureFileOutputRecordingDelegate, AVCapt
     fileprivate var beginZoomScale = CGFloat(1.0)
     fileprivate var maxZoomScale = CGFloat(1.0)
 
-    fileprivate var _imageCompletion: ((_ result: CaptureResult) -> Void)?
+    // One completion per in-flight capture, keyed by the settings' `uniqueID`.
+    // Rapid shutter taps put several captures in flight at once, so a single
+    // stored completion would be overwritten before the earlier photos came
+    // back. Written from `sessionQueue` and read from the photo output's own
+    // delegate queue, hence the lock.
+    fileprivate let captureCompletionsLock = NSLock()
+    fileprivate var _captureCompletions: [Int64: (CaptureResult) -> Void] = [:]
 
+    fileprivate func _setCaptureCompletion(_ completion: @escaping (CaptureResult) -> Void, for uniqueID: Int64) {
+        captureCompletionsLock.lock()
+        defer { captureCompletionsLock.unlock() }
+        _captureCompletions[uniqueID] = completion
+    }
+
+    fileprivate func _takeCaptureCompletion(for uniqueID: Int64) -> ((CaptureResult) -> Void)? {
+        captureCompletionsLock.lock()
+        defer { captureCompletionsLock.unlock() }
+        return _captureCompletions.removeValue(forKey: uniqueID)
+    }
 
     fileprivate func _tempFilePath() -> URL {
         let tempURL = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("tempMovie\(Date().timeIntervalSince1970)").appendingPathExtension("mp4")
@@ -616,7 +633,6 @@ open class CameraManager: NSObject, AVCaptureFileOutputRecordingDelegate, AVCapt
      
      */
     open func capturePicture (_ imageCompletion: @escaping (CaptureResult) -> Void) {
-      _imageCompletion = imageCompletion
         guard cameraIsSetup else {
             _show(NSLocalizedString("No capture session setup", comment: ""), message: NSLocalizedString("I can't take any picture", comment: ""))
             return
@@ -628,7 +644,17 @@ open class CameraManager: NSObject, AVCaptureFileOutputRecordingDelegate, AVCapt
         }
         
         _updateIlluminationMode(flashMode)
-        
+
+        // Resolve the capture orientation on the *calling* thread rather than on
+        // `sessionQueue`. When the device is flat (`.faceUp` / `.faceDown` /
+        // `.unknown` — the common case for a tablet on a bench) this reads the
+        // interface orientation, which has to happen on the main thread. Doing
+        // that from `sessionQueue` means a `DispatchQueue.main.sync` per shot, so
+        // every shutter tap ends up queued behind whatever main-thread work the
+        // previous photo kicked off. Reading it here is free for the usual
+        // main-thread caller.
+        let captureVideoOrientation = _currentCaptureVideoOrientation()
+
         sessionQueue.async { [self] in
             let stillImageOutput = self._getStillImageOutput()
             if let connection = stillImageOutput.connection(with: AVMediaType.video),
@@ -638,55 +664,67 @@ open class CameraManager: NSObject, AVCaptureFileOutputRecordingDelegate, AVCapt
                     connection.isVideoMirrored = true
                 }
                 if connection.isVideoOrientationSupported {
-                    connection.videoOrientation = self._currentCaptureVideoOrientation()
+                    connection.videoOrientation = captureVideoOrientation
                 }
-              
+
               let photoSettings = AVCapturePhotoSettings()
-              let previewPixelType = photoSettings.availablePreviewPhotoPixelFormatTypes.first!
-              let previewFormat = [kCVPixelBufferPixelFormatTypeKey as String: previewPixelType,
-                                             kCVPixelBufferWidthKey as String: 160,
-                                            kCVPixelBufferHeightKey as String: 160]
-              photoSettings.previewPhotoFormat = previewFormat
+              // No `previewPhotoFormat`: nothing reads `previewCGImageRepresentation`,
+              // and the embedded preview is work per shot we don't need.
+              photoSettings.photoQualityPrioritization = .speed
               if let avFlashMode = AVCaptureDevice.FlashMode(rawValue: flashMode.rawValue) {
                 if stillImageOutput.supportedFlashModes .contains(avFlashMode) {
                   photoSettings.flashMode = avFlashMode
                 }
               }
+                self._setCaptureCompletion(imageCompletion, for: photoSettings.uniqueID)
                 stillImageOutput.capturePhoto(with: photoSettings, delegate: self)
             } else {
-                imageCompletion(.failure(CaptureError.noVideoConnection))
+                self._deliver(.failure(CaptureError.noVideoConnection), to: imageCompletion)
             }
         }
     }
-  
+
+  /// Photo-output delegate callbacks arrive on a private queue, but callers hand
+  /// us completions that touch their UI, so hop to main before calling back.
+  fileprivate func _deliver(_ result: CaptureResult, to completion: @escaping (CaptureResult) -> Void) {
+    onMainThread { completion(result) }
+  }
+
   public func photoOutput(_ output: AVCapturePhotoOutput, didFinishProcessingPhoto photo: AVCapturePhoto, error: (any Error)?) {
+    let completion = _takeCaptureCompletion(for: photo.resolvedSettings.uniqueID)
+
     if let error {
       self._show(NSLocalizedString("Error", comment: ""), message: error.localizedDescription)
-      _imageCompletion?(.failure(error))
+      if let completion { _deliver(.failure(error), to: completion) }
       return
     }
 
-    if let cgImageRepresentation = photo.cgImageRepresentation(),
-       let orientationInt = photo.metadata[String(kCGImagePropertyOrientation)] as? Int,
-       let imageOrientation = UIImage.Orientation(rawValue: orientationInt)
-    {
-      let image = UIImage(cgImage: cgImageRepresentation,
-                          scale: 1,
-                          orientation: imageOrientation)
-      let fixedImage = fixOrientation(withImage: image)
-      _imageCompletion?(CaptureResult(fixedImage))
-      
-      if writeFilesToPhoneLibrary {
-        // make sure that doesn't fail the first time
-        if PHPhotoLibrary.authorizationStatus() != .authorized {
-          PHPhotoLibrary.requestAuthorization { status in
-            if status == PHAuthorizationStatus.authorized {
-              self._saveImageToLibrary(image: fixedImage)
-            }
+    guard let cgImageRepresentation = photo.cgImageRepresentation(),
+          let orientationInt = photo.metadata[String(kCGImagePropertyOrientation)] as? Int,
+          let imageOrientation = UIImage.Orientation(rawValue: orientationInt)
+    else {
+      // Don't drop the shot on the floor silently — the caller is counting shutter
+      // taps against photos handed back.
+      if let completion { _deliver(.failure(CaptureError.noImageData), to: completion) }
+      return
+    }
+
+    let image = UIImage(cgImage: cgImageRepresentation,
+                        scale: 1,
+                        orientation: imageOrientation)
+    let fixedImage = fixOrientation(withImage: image)
+    if let completion { _deliver(CaptureResult(fixedImage), to: completion) }
+
+    if writeFilesToPhoneLibrary {
+      // make sure that doesn't fail the first time
+      if PHPhotoLibrary.authorizationStatus() != .authorized {
+        PHPhotoLibrary.requestAuthorization { status in
+          if status == PHAuthorizationStatus.authorized {
+            self._saveImageToLibrary(image: fixedImage)
           }
-        } else {
-          _saveImageToLibrary(image: fixedImage)
         }
+      } else {
+        _saveImageToLibrary(image: fixedImage)
       }
     }
   }
