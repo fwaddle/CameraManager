@@ -6,7 +6,7 @@ import PackageDescription
 let package = Package(
     name: "CameraManager",
     platforms: [
-        .iOS(.v10)
+        .iOS(.v15)
     ],
     products: [
         .library(
