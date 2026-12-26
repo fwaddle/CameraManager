@@ -1366,17 +1366,16 @@ open class CameraManager: NSObject, AVCaptureFileOutputRecordingDelegate, AVCapt
         return _videoOrientation(forDeviceOrientation: deviceOrientation)
     }
     
-    fileprivate func _currentPreviewDeviceOrientation() -> UIDeviceOrientation {
+    /// The preview is part of the UI, so it follows the orientation the UI is drawn in, not the
+    /// device's. `UIDevice.current.orientation` can also be face up, face down or unknown, none of
+    /// which says how the screen is turned: a camera opened in landscape with the iPad held flat
+    /// used to show its preview in portrait. Captures go by gravity instead (`deviceOrientation`).
+    fileprivate func _currentPreviewVideoOrientation() -> AVCaptureVideoOrientation {
         if shouldKeepViewAtOrientationChanges {
             return .portrait
         }
         
-        return UIDevice.current.orientation
-    }
-    
-    fileprivate func _currentPreviewVideoOrientation() -> AVCaptureVideoOrientation {
-        let orientation = _currentPreviewDeviceOrientation()
-        return _videoOrientation(forDeviceOrientation: orientation)
+        return _videoOrientationFromStatusBarOrientation()
     }
     
     open func resetOrientation() {
@@ -1394,30 +1393,6 @@ open class CameraManager: NSObject, AVCaptureFileOutputRecordingDelegate, AVCapt
                 return .landscapeLeft
             case .portraitUpsideDown:
                 return .portraitUpsideDown
-            case .faceUp:
-                /*
-                 Attempt to keep the existing orientation.  If the device was landscape, then face up
-                 getting the orientation from the stats bar would fail every other time forcing it
-                 to default to portrait which would introduce flicker into the preview layer.  This
-                 would not happen if it was in portrait then face up
-                 */
-                if let validPreviewLayer = previewLayer, let connection = validPreviewLayer.connection {
-                    return connection.videoOrientation // Keep the existing orientation
-                }
-                // Could not get existing orientation, try to get it from stats bar
-                return _videoOrientationFromStatusBarOrientation()
-            case .faceDown:
-                /*
-                 Attempt to keep the existing orientation.  If the device was landscape, then face down
-                 getting the orientation from the stats bar would fail every other time forcing it
-                 to default to portrait which would introduce flicker into the preview layer.  This
-                 would not happen if it was in portrait then face down
-                 */
-                if let validPreviewLayer = previewLayer, let connection = validPreviewLayer.connection {
-                    return connection.videoOrientation // Keep the existing orientation
-                }
-                // Could not get existing orientation, try to get it from stats bar
-                return _videoOrientationFromStatusBarOrientation()
             default:
                 return .portrait
         }
